@@ -39,7 +39,7 @@ local function decodeBase64(s)
 end
 
 -- Tiny NNUE (minifish HL64): int16 buffer [FT(own,pt,sq,64) | FTbias64 | outW128 | outB]
-local NNUEBUF = buffer.fromstring(decodeBase64(((getgenv and getgenv().NNUEWeights) or loadstring(game:HttpGet("https://raw.githubusercontent.com/someoneuk/Warehouse/refs/heads/main/Libraries/chess-engine/nnue_weights.luau"))()).WeightsBase64))
+local NNUEBUF = buffer.fromstring(decodeBase64(((getgenv and getgenv().NNUEWeights) or loadstring(game:HttpGet("https://raw.githubusercontent.com/someoneuk/Warehouse/refs/heads/main/Libraries/chess-engine/maia.luau"))()).WeightsBase64))
 
 local function isWhite(code) return code >= 65 and code <= 90 end
 local PT_OF = { p = 0, n = 1, b = 2, r = 3, q = 4, k = 5 }
