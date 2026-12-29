@@ -506,9 +506,12 @@ local function qsearch(p, alpha, beta, ply)
     end
     local stand = evaluate(p)
     if ply >= 16 then return stand end
+    local best = stand
     if not inCheckNow then
-        if stand >= beta then return beta end
+        if stand >= beta then return stand end
         if stand > alpha then alpha = stand end
+    else
+        best = -INF
     end
     local ordered = orderMoves(p, moves, nil, ply)
     for _, mv in ipairs(ordered) do
@@ -517,12 +520,13 @@ local function qsearch(p, alpha, beta, ply)
             or (mv.promo ~= nil)
         if inCheckNow or isCap then
             local s = -qsearch(applyState(p, mv), -beta, -alpha, ply + 1)
-            if stopped then return alpha end
+            if stopped then return best end
+            if s > best then best = s end
             if s > alpha then alpha = s end
-            if alpha >= beta then return beta end
+            if alpha >= beta then return best end
         end
     end
-    return alpha
+    return best
 end
 
 local function negamax(p, depth, alpha, beta, ply)
@@ -577,7 +581,7 @@ local function negamax(p, depth, alpha, beta, ply)
                 history[hi] = (history[hi] or 0) + depth * depth
             end
             ttStore(key, depth, best, 1, bestMvKey)
-            return beta
+            return best
         end
     end
     local flag = (best <= alphaOrig) and 2 or 0
@@ -592,13 +596,11 @@ local function searchRoot(p, rootMoves)
     local ordered = orderMoves(p, rootMoves, nil, 0)
     for depth = 1, 64 do
         stopped = false
-        local alpha = -INF
         local scores = {}
         for _, mv in ipairs(ordered) do
-            local s = -negamax(applyState(p, mv), depth - 1, -INF, -alpha, 1)
+            local s = -negamax(applyState(p, mv), depth - 1, -INF, INF, 1)
             if stopped then break end
             scores[#scores + 1] = { move = mv, uci = moveUci(mv), score = s }
-            if s > alpha then alpha = s end
         end
         if stopped then break end
         table.sort(scores, function(a, b) return a.score > b.score end)
