@@ -1,16 +1,19 @@
 --!native
+--!optimize 2
 local CONFIG = {
     Url = "https://raw.githubusercontent.com/someoneuk/Warehouse/refs/heads/main/Libraries/chess-engine/maia.luau",
 }
 
-local taskLib = task -- nil outside Roblox; used only to yield between layers
+local taskLib = task -- nil outside Roblox
 
 local function yieldFrame()
     if taskLib and taskLib.wait then pcall(taskLib.wait) end
 end
 
+local readf32, writef32, readi8 = buffer.readf32, buffer.writef32, buffer.readi8
+
 ----------------------------------------------------------------------
--- fetch + decode weights
+-- fetch + decode weights into one flat float32 buffer
 ----------------------------------------------------------------------
 local function fetchMaiaData()
     assert(game and game.HttpGet, "MaiaInfer: game:HttpGet unavailable in this environment")
@@ -50,56 +53,51 @@ local function decodeBase64(s)
     return raw
 end
 
+local Data = fetchMaiaData()
+local rawBuf = buffer.fromstring(decodeBase64(Data.WeightsBase64))
+assert(buffer.len(rawBuf) == Data.TotalParams, "MaiaInfer: decoded size mismatch")
+
+local WF = buffer.create(Data.TotalParams * 4) -- dequantized weights, float offsets
+local Lpos = {} -- tensor name -> float offset (element index) in WF
+for _, layer in ipairs(Data.Layers) do
+    Lpos[layer.name] = layer.offset
+    local byteOff = layer.offset
+    local fOff = layer.offset * 4
+    local scale, zp = layer.scale, layer.zeroPoint
+    for j = 0, layer.numel - 1 do
+        writef32(WF, fOff + j * 4, (readi8(rawBuf, byteOff + j) - zp) * scale)
+    end
+end
+rawBuf = nil
+
 local function zeros(n)
     local t = {}
     for i = 1, n do t[i] = 0 end
     return t
 end
 
-local Data = fetchMaiaData()
-local rawBytes = decodeBase64(Data.WeightsBase64)
-assert(#rawBytes == Data.TotalParams, "MaiaInfer: decoded size mismatch")
-
--- WF: dequantized float weights, flat, 1-based (WF index = flattened offset + 1)
-local WF = zeros(Data.TotalParams)
-local Lpos = {} -- tensor name -> 1-based start index in WF
-for _, layer in ipairs(Data.Layers) do
-    Lpos[layer.name] = layer.offset + 1
-    local base = layer.offset
-    local scale, zp = layer.scale, layer.zeroPoint
-    for j = 0, layer.numel - 1 do
-        local byte = string.byte(rawBytes, base + j + 1)
-        local q = byte >= 128 and (byte - 256) or byte
-        WF[base + j + 1] = (q - zp) * scale
-    end
-end
-rawBytes = nil
-
--- Fold batchnorm into conv weights (lc0 stored BN: bn_stddivs holds variance).
+-- Conv spec: weights stay in WF at wOff; BN folded into per-channel scale/bias applied after the sum.
 local function makeConv(prefix, cin, cout, k, hasBN)
-    local wStart = Lpos[prefix .. ".weights"]
-    local perOut = cin * k * k
-    local n = cout * perOut
-    local fw, bias = zeros(n), zeros(cout)
+    local spec = { wOff = Lpos[prefix .. ".weights"], cin = cin, cout = cout, k = k,
+        scale = zeros(cout), bias = zeros(cout) }
     if hasBN then
         local ms = Lpos[prefix .. ".bn_means"]
         local vs = Lpos[prefix .. ".bn_stddivs"]
         local gs = Lpos[prefix .. ".bn_gammas"]
         local bs = Lpos[prefix .. ".bn_betas"]
         for oc = 0, cout - 1 do
-            local scale = WF[gs + oc] / math.sqrt(WF[vs + oc] + 1e-5)
-            bias[oc + 1] = WF[bs + oc] - WF[ms + oc] * scale
-            local base = oc * perOut
-            for j = 0, perOut - 1 do
-                fw[base + j + 1] = WF[wStart + base + j] * scale
-            end
+            local s = readf32(WF, (gs + oc) * 4) / math.sqrt(readf32(WF, (vs + oc) * 4) + 1e-5)
+            spec.scale[oc + 1] = s
+            spec.bias[oc + 1] = readf32(WF, (bs + oc) * 4) - readf32(WF, (ms + oc) * 4) * s
         end
     else
         local bs = Lpos[prefix .. ".biases"]
-        for j = 1, n do fw[j] = WF[wStart + j - 1] end
-        for oc = 1, cout do bias[oc] = WF[bs + oc - 1] end
+        for oc = 0, cout - 1 do
+            spec.scale[oc + 1] = 1
+            spec.bias[oc + 1] = readf32(WF, (bs + oc) * 4)
+        end
     end
-    return { w = fw, b = bias }
+    return spec
 end
 
 local Conv = {}
@@ -113,17 +111,27 @@ Conv.policy1 = makeConv("policy1", 64, 64, 3, true)
 Conv.policy = makeConv("policy", 64, 80, 3, false)
 Conv.value = makeConv("value", 64, 32, 1, true)
 
-local SE, FC1W, FC1B, FC2W, FC2B = {}, nil, nil, nil, nil
+local SE = {}
 for blk = 0, 5 do
     local p = "residual." .. blk .. ".se."
     SE[blk] = { w1 = Lpos[p .. "w1"], b1 = Lpos[p .. "b1"], w2 = Lpos[p .. "w2"], b2 = Lpos[p .. "b2"] }
 end
-FC1W, FC1B = Lpos["ip1_val_w"], Lpos["ip1_val_b"]
-FC2W, FC2B = Lpos["ip2_val_w"], Lpos["ip2_val_b"]
+local FC1W, FC1B = Lpos["ip1_val_w"], Lpos["ip1_val_b"]
+local FC2W, FC2B = Lpos["ip2_val_w"], Lpos["ip2_val_b"]
+
+-- Preallocated activation buffers, reused by every Infer call (not reentrant).
+local function actBuf(channels) return buffer.create(channels * 64 * 4) end
+local inBuf = actBuf(112)
+local bufA, bufB, bufC = actBuf(64), actBuf(64), actBuf(64)
+local polBuf = actBuf(80)
+local valBuf = actBuf(32)
+local pooledBuf = buffer.create(64 * 4)
+local hidBuf = buffer.create(8 * 4)
+local excBuf = buffer.create(128 * 4)
+local hvBuf = buffer.create(128 * 4)
 
 ----------------------------------------------------------------------
--- forward pass. Activations: flat arrays, index = channel*64 + sq + 1,
--- sq = file + 8*rank (from side-to-move perspective).
+-- forward pass. Activations: buffers indexed by (channel*64 + sq) floats.
 ----------------------------------------------------------------------
 local TAPS = {}
 for sq = 0, 63 do
@@ -143,98 +151,151 @@ for sq = 0, 63 do
     TAPS[sq + 1] = taps
 end
 
-local function conv3x3(inp, cin, conv, cout, relu, active)
-    local w, bias = conv.w, conv.b
-    local out = zeros(cout * 64)
+local function dot(wFloatOff, inpBuf, inFloatOff, len)
+    local wB = wFloatOff * 4
+    local iB = inFloatOff * 4
+    local s1, s2, s3, s4 = 0, 0, 0, 0
+    local limit = len - (len % 4)
+    local i = 0
+    while i < limit do
+        s1 = s1 + readf32(WF, wB) * readf32(inpBuf, iB)
+        s2 = s2 + readf32(WF, wB + 4) * readf32(inpBuf, iB + 4)
+        s3 = s3 + readf32(WF, wB + 8) * readf32(inpBuf, iB + 8)
+        s4 = s4 + readf32(WF, wB + 12) * readf32(inpBuf, iB + 12)
+        wB = wB + 16
+        iB = iB + 16
+        i = i + 4
+    end
+    local total = s1 + s2 + s3 + s4
+    while i < len do
+        total = total + readf32(WF, wB) * readf32(inpBuf, iB)
+        wB = wB + 4
+        iB = iB + 4
+        i = i + 1
+    end
+    return total
+end
+
+local function conv3x3(inpBuf, spec, outBuf, relu, active)
+    local cin, cout = spec.cin, spec.cout
+    local wBase0 = spec.wOff * 4
+    local perOcBytes = cin * 36
     for oc = 0, cout - 1 do
-        local wb, ob, b = oc * cin * 9, oc * 64, bias[oc + 1]
+        local wOc = wBase0 + oc * perOcBytes
+        local ob = oc * 256
+        local scale, bias = spec.scale[oc + 1], spec.bias[oc + 1]
         for sq = 0, 63 do
-            local acc = b
+            local acc = 0
             local taps = TAPS[sq + 1]
             if active then
                 for ai = 1, #active do
                     local ic = active[ai]
-                    local ib, wic = ic * 64, wb + ic * 9
+                    local ib = ic * 256 + sq * 4
+                    local wic = wOc + ic * 36
                     for ti = 1, #taps do
                         local t = taps[ti]
-                        acc = acc + inp[ib + sq + t[1] + 1] * w[wic + t[2]]
+                        acc = acc + readf32(inpBuf, ib + t[1] * 4) * readf32(WF, wic + (t[2] - 1) * 4)
                     end
                 end
             else
                 for ti = 1, #taps do
                     local t = taps[ti]
-                    local src, kk = sq + t[1], t[2]
-                    for ic = 0, cin - 1 do
-                        acc = acc + inp[ic * 64 + src + 1] * w[wb + ic * 9 + kk]
+                    local srcB = (sq + t[1]) * 4
+                    local wOff = wOc + (t[2] - 1) * 4
+                    local s1, s2, s3, s4 = 0, 0, 0, 0
+                    local limit = cin - (cin % 4)
+                    local ic = 0
+                    while ic < limit do
+                        s1 = s1 + readf32(WF, wOff) * readf32(inpBuf, srcB + ic * 256)
+                        s2 = s2 + readf32(WF, wOff + 36) * readf32(inpBuf, srcB + (ic + 1) * 256)
+                        s3 = s3 + readf32(WF, wOff + 72) * readf32(inpBuf, srcB + (ic + 2) * 256)
+                        s4 = s4 + readf32(WF, wOff + 108) * readf32(inpBuf, srcB + (ic + 3) * 256)
+                        wOff = wOff + 144
+                        ic = ic + 4
+                    end
+                    acc = acc + s1 + s2 + s3 + s4
+                    while ic < cin do
+                        acc = acc + readf32(WF, wOff) * readf32(inpBuf, srcB + ic * 256)
+                        wOff = wOff + 36
+                        ic = ic + 1
                     end
                 end
             end
-            if relu and acc < 0 then acc = 0 end
-            out[ob + sq + 1] = acc
+            local v = acc * scale + bias
+            if relu and v < 0 then v = 0 end
+            writef32(outBuf, ob + sq * 4, v)
         end
     end
-    return out
 end
 
-local function conv1x1(inp, cin, conv, cout, relu)
-    local w, bias = conv.w, conv.b
-    local out = zeros(cout * 64)
+local function conv1x1(inpBuf, spec, outBuf, relu)
+    local cin, cout = spec.cin, spec.cout
+    local wBase0 = spec.wOff * 4
     for oc = 0, cout - 1 do
-        local wb, ob, b = oc * cin, oc * 64, bias[oc + 1]
+        local wOc = wBase0 + oc * cin * 4
+        local ob = oc * 256
+        local scale, bias = spec.scale[oc + 1], spec.bias[oc + 1]
         for sq = 0, 63 do
-            local acc = b
-            for ic = 0, cin - 1 do
-                acc = acc + inp[ic * 64 + sq + 1] * w[wb + ic + 1]
+            local srcB = sq * 4
+            local s1, s2, s3, s4 = 0, 0, 0, 0
+            local limit = cin - (cin % 4)
+            local ic = 0
+            local wOff = wOc
+            while ic < limit do
+                s1 = s1 + readf32(WF, wOff) * readf32(inpBuf, srcB + ic * 256)
+                s2 = s2 + readf32(WF, wOff + 4) * readf32(inpBuf, srcB + (ic + 1) * 256)
+                s3 = s3 + readf32(WF, wOff + 8) * readf32(inpBuf, srcB + (ic + 2) * 256)
+                s4 = s4 + readf32(WF, wOff + 12) * readf32(inpBuf, srcB + (ic + 3) * 256)
+                wOff = wOff + 16
+                ic = ic + 4
             end
-            if relu and acc < 0 then acc = 0 end
-            out[ob + sq + 1] = acc
+            local acc = s1 + s2 + s3 + s4
+            while ic < cin do
+                acc = acc + readf32(WF, wOff) * readf32(inpBuf, srcB + ic * 256)
+                wOff = wOff + 4
+                ic = ic + 1
+            end
+            local v = acc * scale + bias
+            if relu and v < 0 then v = 0 end
+            writef32(outBuf, ob + sq * 4, v)
         end
     end
-    return out
 end
 
-local function residualBlock(inp, blk)
-    local h = conv3x3(inp, 64, Conv.res1[blk], 64, true)
+local function residualBlock(blk)
+    -- trunk currently in bufA; leaves result in bufA (conv1 A->B, conv2 B->C, SE+skip C+A->A)
+    conv3x3(bufA, Conv.res1[blk], bufB, true, nil)
     yieldFrame()
-    h = conv3x3(h, 64, Conv.res2[blk], 64, false) -- no activation; SE path
+    conv3x3(bufB, Conv.res2[blk], bufC, false, nil)
     yieldFrame()
     local se = SE[blk]
-    -- squeeze: global average pool
-    local pooled = zeros(64)
     for c = 0, 63 do
-        local acc, base = 0, c * 64
-        for sq = 1, 64 do acc = acc + h[base + sq] end
-        pooled[c + 1] = acc / 64
+        local acc, base = 0, c * 256
+        for sq = 0, 63 do
+            acc = acc + readf32(bufC, base + sq * 4)
+        end
+        writef32(pooledBuf, c * 4, acc / 64)
     end
-    -- fc1 64->8, relu
-    local hid = zeros(8)
     for j = 0, 7 do
-        local acc, wb = WF[se.b1 + j], se.w1 + j * 64
-        for i = 0, 63 do acc = acc + WF[wb + i] * pooled[i + 1] end
-        hid[j + 1] = acc > 0 and acc or 0
+        local v = dot(se.w1 + j * 64, pooledBuf, 0, 64) + readf32(WF, (se.b1 + j) * 4)
+        writef32(hidBuf, j * 4, v > 0 and v or 0)
     end
-    -- fc2 8->128; first 64 = gamma (sigmoid), next 64 = beta
-    local exc = zeros(128)
     for m = 0, 127 do
-        local acc, wb = WF[se.b2 + m], se.w2 + m * 8
-        for j = 0, 7 do acc = acc + WF[wb + j] * hid[j + 1] end
-        exc[m + 1] = acc
+        writef32(excBuf, m * 4, dot(se.w2 + m * 8, hidBuf, 0, 8) + readf32(WF, (se.b2 + m) * 4))
     end
-    -- out = relu(skip + sigmoid(gamma)*x + beta)
-    local out = zeros(64 * 64)
     for c = 0, 63 do
-        local g = 1 / (1 + math.exp(-exc[c + 1]))
-        local beta, base = exc[64 + c + 1], c * 64
-        for sq = 1, 64 do
-            local v = inp[base + sq] + g * h[base + sq] + beta
-            out[base + sq] = v > 0 and v or 0
+        local g = 1 / (1 + math.exp(-readf32(excBuf, c * 4)))
+        local beta, base = readf32(excBuf, (64 + c) * 4), c * 256
+        for sq = 0, 63 do
+            local off = base + sq * 4
+            local v = readf32(bufA, off) + g * readf32(bufC, off) + beta
+            writef32(bufA, off, v > 0 and v or 0)
         end
     end
-    return out
 end
 
 ----------------------------------------------------------------------
--- FEN parsing + lc0 classical 112-plane encoding
+-- FEN parsing + lc0 classical 112-plane encoding (into inBuf)
 ----------------------------------------------------------------------
 local PIECE_IDX = { p = 0, n = 1, b = 2, r = 3, q = 4, k = 5 }
 
@@ -293,13 +354,13 @@ local function frameBoard(board, ownerWhite)
     return fr
 end
 
-local function putSlice(x, basePlane, frame, ownerWhite)
+local function putSlice(basePlane, frame, ownerWhite)
     for sq = 0, 63 do
         local pc = frame[sq + 1]
         if pc then
             local ours = (isWhite(string.byte(pc)) == ownerWhite)
             local p = PIECE_IDX[string.lower(pc)] + (ours and 0 or 6)
-            x[(basePlane + p) * 64 + sq + 1] = 1
+            writef32(inBuf, ((basePlane + p) * 64 + sq) * 4, 1)
         end
     end
 end
@@ -312,8 +373,7 @@ end
 
 local function encode(fen, historyFens)
     local cur = parseFen(fen)
-    local x = zeros(112 * 64)
-    -- collect slice descriptors: {parsed=..., isFill=bool}
+    buffer.fill(inBuf, 0, 0, buffer.len(inBuf))
     local slices = { { p = cur, fill = false } }
     local hist = {}
     if historyFens then
@@ -325,13 +385,12 @@ local function encode(fen, historyFens)
         else
             local oldest = hist[#hist] or cur
             if isStartpos(oldest.board) then
-                slices[i + 1] = false -- fen_only: startpos is not synthesized
+                slices[i + 1] = false
             else
                 slices[i + 1] = { p = oldest, fill = true }
             end
         end
     end
-    -- repetition flags (real slices only): same sig reappears in older slices
     local reps = {}
     for i = 1, #slices do
         local s = slices[i]
@@ -353,7 +412,6 @@ local function encode(fen, historyFens)
         if s then
             local frame = frameBoard(s.p.board, cur.stmWhite)
             if s.fill and s.p.epFile >= 0 then
-                -- undo the double push in synthesized slices (lc0 legacy behaviour)
                 local pusherWhite = not s.p.stmWhite
                 local rfrom, rto
                 if pusherWhite == cur.stmWhite then rfrom, rto = 3, 1 else rfrom, rto = 4, 6 end
@@ -365,37 +423,35 @@ local function encode(fen, historyFens)
                     frame[s.p.epFile + 8 * rto + 1] = pawn
                 end
             end
-            putSlice(x, (i - 1) * 13, frame, cur.stmWhite)
+            putSlice((i - 1) * 13, frame, cur.stmWhite)
             local rep = s.fill and oldestRep or (reps[i] or 0)
             if rep == 1 then
-                local base = (i - 1) * 13 * 64 + 12 * 64
-                for sq = 1, 64 do x[base + sq] = 1 end
+                local base = ((i - 1) * 13 + 12) * 256
+                for sq = 0, 63 do writef32(inBuf, base + sq * 4, 1) end
             end
         end
     end
-    -- aux planes 104..111
     local function setPlane(p, v)
-        local base = p * 64
-        for sq = 1, 64 do x[base + sq] = v end
+        local base = p * 256
+        for sq = 0, 63 do writef32(inBuf, base + sq * 4, v) end
     end
     local function right(ch) return string.find(cur.castling, ch, 1, true) ~= nil end
     setPlane(104, (cur.stmWhite and right("Q") or right("q")) and 1 or 0)
     setPlane(105, (cur.stmWhite and right("K") or right("k")) and 1 or 0)
     setPlane(106, (cur.stmWhite and right("q") or right("Q")) and 1 or 0)
     setPlane(107, (cur.stmWhite and right("k") or right("K")) and 1 or 0)
-    setPlane(108, cur.stmWhite and 0 or 1) -- classical: black-to-move flag
-    setPlane(109, cur.half)                -- rule50 (unnormalized, as lc0 feeds it)
+    setPlane(108, cur.stmWhite and 0 or 1)
+    setPlane(109, cur.half)
     setPlane(110, 0)
     setPlane(111, 1)
-    -- active input channels (for a faster input convolution)
     local active = {}
     for p = 0, 111 do
-        local base = p * 64
-        for sq = 1, 64 do
-            if x[base + sq] ~= 0 then active[#active + 1] = p break end
+        local base = p * 256
+        for sq = 0, 63 do
+            if readf32(inBuf, base + sq * 4) ~= 0 then active[#active + 1] = p break end
         end
     end
-    return x, active
+    return active
 end
 
 ----------------------------------------------------------------------
@@ -405,14 +461,13 @@ local KNIGHT_OFF = { {1,2},{2,1},{2,-1},{1,-2},{-1,-2},{-2,-1},{-2,1},{-1,2} }
 local KING_OFF = { {0,1},{1,1},{1,0},{1,-1},{0,-1},{-1,-1},{-1,0},{-1,1} }
 local DIAG = { {1,1},{1,-1},{-1,1},{-1,-1} }
 local STRAIGHT = { {0,1},{0,-1},{1,0},{-1,0} }
-local QDIR = { {0,1},{1,1},{1,0},{1,-1},{0,-1},{-1,-1},{-1,0},{-1,1} } -- N,NE,E,SE,S,SW,W,NW
+local QDIR = { {0,1},{1,1},{1,0},{1,-1},{0,-1},{-1,-1},{-1,0},{-1,1} }
 
 local function sqOf(f, r) return f + 8 * r end
 local function onBoard(f, r) return f >= 0 and f < 8 and r >= 0 and r < 8 end
 
 local function isAttacked(board, sq, byWhite)
     local f, r = sq % 8, math.floor(sq / 8)
-    -- pawns: a white pawn attacks from one rank below the target
     local pr = byWhite and (r - 1) or (r + 1)
     if pr >= 0 and pr < 8 then
         for _, df in ipairs({ -1, 1 }) do
@@ -531,7 +586,6 @@ local function generatePseudo(p)
             end
         end
     end
-    -- castling
     local home = stmWhite and 0 or 7
     local kFrom = sqOf(4, home)
     local function castle(kside)
@@ -608,7 +662,7 @@ end
 
 local function sign(x) return (x > 0 and 1) or (x < 0 and -1) or 0 end
 
-local function moveScore(pol, mv, stmWhite)
+local function moveScore(mv, stmWhite)
     local function canon(sq)
         local f, r = sq % 8, math.floor(sq / 8)
         return f, (stmWhite and r or (7 - r))
@@ -619,14 +673,13 @@ local function moveScore(pol, mv, stmWhite)
     local plane
     if mv.promo then
         if mv.promo == "n" then
-            -- knight promotion is encoded as a normal 1-step queen move
             local di
             for i, d in ipairs(QDIR) do
                 if d[1] == sign(dx) and d[2] == sign(dy) then di = i - 1 break end
             end
             plane = di * 7
         else
-            local pdi = dx + 1 -- -1->0 (NW), 0->1 (N), 1->2 (NE)
+            local pdi = dx + 1
             local ppi = ({ r = 0, b = 1, q = 2 })[mv.promo]
             plane = 64 + pdi * 3 + ppi
         end
@@ -650,7 +703,7 @@ local function moveScore(pol, mv, stmWhite)
             plane = di * 7 + (steps - 1)
         end
     end
-    return pol[plane * 64 + ff + 8 * fr + 1]
+    return readf32(polBuf, (plane * 64 + ff + 8 * fr) * 4)
 end
 
 local function sqName(sq)
@@ -664,16 +717,6 @@ end
 
 ----------------------------------------------------------------------
 -- board translator: your squares -> FEN placement
--- Input: array of 64 cells ordered a8,b8,...,h8,a7,...,h1 (index 1 = a8,
--- index 64 = h1), or a map keyed by square name ({ a8 = ..., h1 = ... }).
--- Cell values: 0 / false / nil / "" / "." = empty. Otherwise a piece code:
---   "Nc3", "pe5", "Q", "k"  -> first letter is the piece (N = knight),
---                             uppercase = White, lowercase = Black;
---                             anything after the letter is ignored
---   "wNc3", "bPe4"          -> explicit color prefix + uppercase piece letter
---   "white knight", "black pawn", Instances (uses .Name; gains color from
---                             Color/Team/Owner/IsWhite attributes when present)
---   numbers 1..6 / -1..-6   -> P,N,B,R,Q,K (negative = Black); 0 = empty
 ----------------------------------------------------------------------
 local PIECE_FROM_CHAR = { p = "P", n = "N", b = "B", r = "R", q = "Q", k = "K" }
 local PIECE_BY_NUMBER = { "P", "N", "B", "R", "Q", "K" }
@@ -703,7 +746,7 @@ local function parsePieceCell(v)
         if type(name) == "string" then return parsePieceCell(name) end
         return false
     end
-    if tv == "userdata" then -- Roblox Instance representing the piece
+    if tv == "userdata" then
         if typeof and typeof(v) == "Instance" then
             local pc = parsePieceCell(v.Name)
             if pc and v.GetAttribute then
@@ -835,10 +878,6 @@ end
 ----------------------------------------------------------------------
 local Maia = {}
 
--- Accepts a FEN string, or a board table (see boardToFen above).
--- Board form: Infer(squares, opts?, historyBoards?) where opts may hold
--- stm/stmWhite/sideToMove, castling, ep, half, fullmove. History entries
--- may themselves be FEN strings or board tables.
 function Maia.Infer(inputArg, second, third)
     local fen, historyFens
     if type(inputArg) == "table" then
@@ -869,32 +908,28 @@ function Maia.Infer(inputArg, second, third)
         historyFens = second
     end
     local parsed = parseFen(fen)
-    local input, active = encode(fen, historyFens)
+    local active = encode(fen, historyFens)
 
-    local h = conv3x3(input, 112, Conv.input, 64, true, active)
+    conv3x3(inBuf, Conv.input, bufA, true, active)
     yieldFrame()
     for blk = 0, 5 do
-        h = residualBlock(h, blk)
+        residualBlock(blk)
         yieldFrame()
     end
-    local ph = conv3x3(h, 64, Conv.policy1, 64, true)
+    conv3x3(bufA, Conv.policy1, bufB, true, nil)
     yieldFrame()
-    local pol = conv3x3(ph, 64, Conv.policy, 80, false)
+    conv3x3(bufB, Conv.policy, polBuf, false, nil)
     yieldFrame()
 
-    local vh = conv1x1(h, 64, Conv.value, 32, true) -- flat layout = c*64+sq
+    conv1x1(bufA, Conv.value, valBuf, true)
     yieldFrame()
-    local hv = zeros(128)
-    for v = 0, 127 do
-        local acc, wb = WF[FC1B + v], FC1W + v * 2048
-        for i = 0, 2047 do acc = acc + WF[wb + i] * vh[i + 1] end
-        hv[v + 1] = acc > 0 and acc or 0
-    end
     local logits = zeros(3)
+    for v = 0, 127 do
+        local val = dot(FC1W + v * 2048, valBuf, 0, 2048) + readf32(WF, (FC1B + v) * 4)
+        writef32(hvBuf, v * 4, val > 0 and val or 0)
+    end
     for m = 0, 2 do
-        local acc, wb = WF[FC2B + m], FC2W + m * 128
-        for j = 0, 127 do acc = acc + WF[wb + j] * hv[j + 1] end
-        logits[m + 1] = acc
+        logits[m + 1] = dot(FC2W + m * 128, hvBuf, 0, 128) + readf32(WF, (FC2B + m) * 4)
     end
     local mx = math.max(logits[1], logits[2], logits[3])
     local exps = { math.exp(logits[1] - mx), math.exp(logits[2] - mx), math.exp(logits[3] - mx) }
@@ -904,7 +939,7 @@ function Maia.Infer(inputArg, second, third)
     local moves, kingSq = legalMoves(parsed)
     local scored = {}
     for _, mv in ipairs(moves) do
-        scored[#scored + 1] = { move = moveUci(mv), score = moveScore(pol, mv, parsed.stmWhite) }
+        scored[#scored + 1] = { move = moveUci(mv), score = moveScore(mv, parsed.stmWhite) }
     end
     table.sort(scored, function(a, b) return a.score > b.score end)
     local top = {}
@@ -938,4 +973,5 @@ function Maia.BestMove(...)
     return Maia.Infer(...).bestMove
 end
 
+if getgenv then getgenv().MaiaInfer = Maia end
 return Maia
