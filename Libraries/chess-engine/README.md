@@ -1,7 +1,7 @@
 # MaiaInfer.luau API
 
 ```lua
-local Maia = loadstring(game:HttpGet("https://raw.githubusercontent.com/someoneuk/Warehouse/refs/heads/main/Libraries/chess-engine/MaiaInfer.luau"))
+local Maia = loadstring(game:HttpGet("https://raw.githubusercontent.com/someoneuk/Warehouse/refs/heads/main/Libraries/chess-engine/MaiaInfer.luau"))()
 ```
 
 ## `Maia.Infer(fen, historyFens?)`
