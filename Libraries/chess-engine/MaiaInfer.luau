@@ -1,30 +1,6 @@
 --!native
--- MaiaInfer.luau (Roblox UNC / Luau)
--- Fetches the storage-only Maia weights module from GitHub, runs the full
--- LeelaChessZero/Maia forward pass in plain Luau, and reports the best move.
---
--- Usage:
---   local Maia = loadstring(readfile("MaiaInfer.luau"))()   -- or however you load it
---   local r = Maia.Infer("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
---   --> r.bestMove (UCI, e.g. "e7e5"), r.wdl {win,draw,loss}, r.topMoves
--- Or feed your own board (see BoardToFen/InferBoard below): pass a table of
--- 64 cells in order a8,b8,...,h8,a7,...,h1 (or a map keyed by square name),
--- each cell 0/false for empty, or a piece code like "Nc3" / "pe5" / "Q"
--- (uppercase = White, lowercase = Black, trailing square text is ignored):
---   local r = Maia.InferBoard(myBoard, { stm = "b" })  -- stm optional, default "w"
--- Works for either side to move (White or Black), from the FEN stm field.
--- Optionally pass history FENs (previous positions, most recent first):
---   Maia.Infer(fen, {fenOnePlyAgo, fenTwoPliesAgo, ...})
--- Without history it synthesizes them the way lc0 does from a bare FEN
--- (history-fill=fen_only: repeat the position, startpos stays zero-filled).
---
--- Set CONFIG.RunOnLoad = false to use this purely as a module.
-
 local CONFIG = {
     Url = "https://raw.githubusercontent.com/someoneuk/Warehouse/refs/heads/main/Libraries/chess-engine/maia.luau",
-    Fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-    HistoryFens = nil, -- e.g. { ".... b KQkq - 1 1", ".... w KQkq - 0 1" } most recent first
-    RunOnLoad = true,
 }
 
 local taskLib = task -- nil outside Roblox; used only to yield between blocks
@@ -140,9 +116,6 @@ for blk = 0, 5 do
 end
 FC1W, FC1B = Lpos["ip1_val_w"], Lpos["ip1_val_b"]
 FC2W, FC2B = Lpos["ip2_val_w"], Lpos["ip2_val_b"]
-
-print("[MaiaInfer] weights loaded: " .. Data.TotalParams .. " params, "
-    .. Data.TensorCount .. " tensors")
 
 ----------------------------------------------------------------------
 -- forward pass. Activations: flat arrays, index = channel*64 + sq + 1,
@@ -953,23 +926,6 @@ end
 
 function Maia.BestMove(...)
     return Maia.Infer(...).bestMove
-end
-
-if CONFIG.RunOnLoad then
-    local r = Maia.Infer(CONFIG.Fen, CONFIG.HistoryFens)
-    if r.bestMove then
-        print("[MaiaInfer] FEN: " .. CONFIG.Fen)
-        print(string.format("[MaiaInfer] best move: %s (score %.2f)", r.bestMove, r.topMoves[1].score))
-        print(string.format("[MaiaInfer] WDL win/draw/loss: %.1f%% / %.1f%% / %.1f%%",
-            r.wdl.win * 100, r.wdl.draw * 100, r.wdl.loss * 100))
-        local parts = {}
-        for _, t in ipairs(r.topMoves) do
-            parts[#parts + 1] = string.format("%s (%.2f)", t.move, t.score)
-        end
-        print("[MaiaInfer] top moves: " .. table.concat(parts, ", "))
-    else
-        print("[MaiaInfer] no legal moves (" .. tostring(r.status) .. ") for FEN: " .. CONFIG.Fen)
-    end
 end
 
 return Maia
