@@ -3,7 +3,11 @@ local CONFIG = {
     Url = "https://raw.githubusercontent.com/someoneuk/Warehouse/refs/heads/main/Libraries/chess-engine/maia.luau",
 }
 
-local taskLib = task -- nil outside Roblox; used only to yield between blocks
+local taskLib = task -- nil outside Roblox; used only to yield between layers
+
+local function yieldFrame()
+    if taskLib and taskLib.wait then pcall(taskLib.wait) end
+end
 
 ----------------------------------------------------------------------
 -- fetch + decode weights
@@ -191,7 +195,9 @@ end
 
 local function residualBlock(inp, blk)
     local h = conv3x3(inp, 64, Conv.res1[blk], 64, true)
+    yieldFrame()
     h = conv3x3(h, 64, Conv.res2[blk], 64, false) -- no activation; SE path
+    yieldFrame()
     local se = SE[blk]
     -- squeeze: global average pool
     local pooled = zeros(64)
@@ -866,14 +872,18 @@ function Maia.Infer(inputArg, second, third)
     local input, active = encode(fen, historyFens)
 
     local h = conv3x3(input, 112, Conv.input, 64, true, active)
+    yieldFrame()
     for blk = 0, 5 do
         h = residualBlock(h, blk)
-        if taskLib and taskLib.wait then pcall(taskLib.wait) end
+        yieldFrame()
     end
     local ph = conv3x3(h, 64, Conv.policy1, 64, true)
+    yieldFrame()
     local pol = conv3x3(ph, 64, Conv.policy, 80, false)
+    yieldFrame()
 
     local vh = conv1x1(h, 64, Conv.value, 32, true) -- flat layout = c*64+sq
+    yieldFrame()
     local hv = zeros(128)
     for v = 0, 127 do
         local acc, wb = WF[FC1B + v], FC1W + v * 2048
