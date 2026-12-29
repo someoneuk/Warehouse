@@ -8,7 +8,7 @@ local Maia = loadstring(readfile("MaiaInfer.luau"))()
 
 ```lua
 local r = Maia.Infer("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
--- Output: r.bestMove == "e7e5"
+-- Output: r.bestMove == "e7e5" -- pawn from e7 to e5 (from-square + to-square)
 -- Output: r.wdl.win ~= 0.431
 -- Output: r.topMoves[1].move == "e7e5"
 -- Output: r.status == "ok"
@@ -96,7 +96,7 @@ local fen = Maia.BoardToFen(squares, { stm = "b" })
 
 | Field | Meaning |
 |---|---|
-| `bestMove` | UCI move (`"e2e4"`, `"a7a8q"`) with the highest model score among legal moves; `nil` if there are none |
+| `bestMove` | UCI move as from-square + to-square (`"e2e4"` = pawn e2→e4, `"a7a8q"` = promotion to queen) with the highest model score among legal moves; `nil` if there are none |
 | `wdl` | `{ win, draw, loss }` probabilities for the side to move, from the model's value head |
 | `topMoves` | up to 5 `{ move, score }` entries, best first; `score` is the raw policy logit, only comparable within the same position |
 | `legalMoveCount` | number of legal moves found |
