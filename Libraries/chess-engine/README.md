@@ -8,6 +8,10 @@ local Maia = loadstring(readfile("MaiaInfer.luau"))()
 
 ```lua
 local r = Maia.Infer("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+-- Output: r.bestMove == "e7e5"
+-- Output: r.wdl.win ~= 0.431
+-- Output: r.topMoves[1].move == "e7e5"
+-- Output: r.status == "ok"
 ```
 
 - `fen` — position to evaluate.
@@ -21,7 +25,9 @@ otherwise it is treated as history.
 ## `Maia.InferBoard(squares, opts?, historyBoards?)`
 
 ```lua
-local r = Maia.InferBoard(mySquares, { stm = "b" })
+local r = Maia.InferBoard(mySquares, { stm = "b" }) -- mySquares = board after 1.e4
+-- Output: r.bestMove == "e7e5"
+-- Output: r.wdl.win ~= 0.431
 ```
 
 Same as the board form of `Maia.Infer`: converts the board, runs the
@@ -30,8 +36,11 @@ model, and returns the same result table.
 ## `Maia.BestMove(...)`
 
 ```lua
-local move = Maia.BestMove(fen)                      -- FEN form
-local move = Maia.BestMove(mySquares, { stm = "b" }) -- board form
+local move = Maia.BestMove(fen)                      -- fen = position after 1.e4
+-- Output: "e7e5"
+
+local move2 = Maia.BestMove(mySquares, { stm = "b" }) -- board form, same position
+-- Output: "e7e5"
 ```
 
 Same arguments as `Maia.Infer`. Returns only `bestMove`, for when you
@@ -40,8 +49,8 @@ just need the move.
 ## `Maia.BoardToFen(squares, opts?)`
 
 ```lua
-local fen = Maia.BoardToFen(mySquares, { stm = "b" })
--- fen == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+local fen = Maia.BoardToFen(mySquares, { stm = "b" }) -- mySquares = board after 1.e4
+-- Output: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
 ```
 
 Returns the FEN string for a board table, without running inference.
@@ -63,6 +72,12 @@ Cell values:
 - Tables with a `Name`/`name`/`Piece`/`piece`/`Type`/`type` string field,
   and Roblox `Instance`s (by `Name`, colour overridable via `Color`/
   `Team`/`Owner`/`IsWhite` attributes) — parsed as above.
+
+```lua
+local squares = { a8 = "ra8", b8 = "nb8", c8 = "bb8", e4 = "Pe4" } -- sparse map form
+local fen = Maia.BoardToFen(squares, { stm = "b" })
+-- Output: "rnb5/8/8/8/4P3/8/8/8 b - - 0 1" -- only the squares you set; rest empty
+```
 
 ## Options (`opts`)
 
@@ -87,3 +102,14 @@ Cell values:
 | `legalMoveCount` | number of legal moves found |
 | `status` | `"ok"`, `"checkmate"`, or `"stalemate"` |
 | `fen` | the FEN evaluated (generated from the board, for board input) |
+
+Example (start position):
+
+```lua
+local r = Maia.Infer("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+-- Output: r.bestMove == "e2e4"
+-- Output: r.wdl.win ~= 0.485, r.wdl.draw ~= 0.067, r.wdl.loss ~= 0.448
+-- Output: r.topMoves[1] == { move = "e2e4", score = 14.31 }
+-- Output: r.legalMoveCount == 20
+-- Output: r.status == "ok"
+```
